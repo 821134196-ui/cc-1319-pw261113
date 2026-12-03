@@ -1,0 +1,100 @@
+
+============================================================================================
+场景 0/1：真实小模型加载、版本质量与两级缓存
+============================================================================================
+  Profile stable    encoder=text-encoder-tiny@v1 params=6116  scorer=risk-scorer-tiny@v1 params=13
+    训练样本=96 epochs=260 seed=7 训练精度=1.000 留出精度=0.917 当前留出复核=0.917
+  Profile upgraded  encoder=text-encoder-tiny@v2 params=7596  scorer=risk-scorer-tiny@v2 params=13
+    训练样本=130 epochs=360 seed=21 训练精度=1.000 留出精度=1.000 当前留出复核=1.000
+  [PASS] 一级缓存：首次未命中、第二次命中且绑定 v1  | first_hit=False second_hit=True
+  [PASS] 串联正式结果类型正确且与直接模型计算一致  | kind=formal label=risk score=0.999894 direct=0.999894 schema_errors=[]
+  [PASS] 相同请求第二次命中正式结果缓存  | result_hit=True
+  [PASS] 安全文本端到端判定为 safe  | score=0.000259
+  缓存统计： {'text-encoder-tiny@v1': {'hits': 2, 'misses': 2, 'puts': 2}} | result: {'entries': 2, 'hits': 1, 'misses': 2, 'puts': 2, 'evictions': 0}
+
+============================================================================================
+场景 2：模型版本更换 —— 缓存绑定来源版本，旧命名空间保留
+============================================================================================
+  [PASS] 切换前：v1 一级缓存有记录、v2 命名空间无记录
+  留出集 v1 精度=0.917 / v2 精度=1.000；v2 修正的样例：代码评审通过后就可以合并到 main
+  -> 管理接口切换 active profile: stable(v1) => upgraded(v2)
+  [PASS] 注册表切换到 upgraded
+  [PASS] v2 下同一输入一级缓存未命中并按 v2 重新编码  | v2 score=0.999775 label=risk
+  [PASS] v1 缓存命名空间在切换后仍保留（版本隔离而非清空）
+  -> 切回 stable(v1)
+  [PASS] 切回 v1 后一级缓存与正式结果缓存均命中  | stage1_hit=True result_hit=True score=0.008663
+  版本命名空间缓存条目数： {'text-encoder-tiny@v1': 3, 'text-encoder-tiny@v2': 1}
+
+============================================================================================
+场景 3：哪些调用接受替代 —— 策略显式定义，严格调用只返回类型化错误
+============================================================================================
+  策略规则：
+    - fallback only on stage2 timeout/overload/circuit-open
+    - per-request fallback_allowed must be true (batch items may override the batch default)
+    - strict calls (strict=true / /v1/strict) always return kind=error with code STAGE2_TIMEOUT instead of a substitute
+    - fallback responses carry a certified score interval and are never written to the formal result cache
+  [PASS] 显式允许替代的调用：超时返回 kind=fallback 且类型校验通过  | reason=STAGE2_TIMEOUT fb_label=risk fb_score=0.790 bound=[0.0000,1.0000] errors=[]
+  [PASS] 显式拒绝替代的调用：返回 kind=error / STAGE2_TIMEOUT / retriable  | code=STAGE2_TIMEOUT
+  [PASS] 严格面 strict=True：即使策略默认允许也不产出替代
+  [PASS] 替代结果未进入正式结果缓存（缓存条目数=0）
+  [PASS] ResultCache.put 在缓存边界硬拒绝 kind=fallback 记录
+
+============================================================================================
+场景 4：批内部分超时 —— 5 正式 / 2 带界替代 / 1 拒绝替代错误，按类型核对
+============================================================================================
+  [PASS] 批量响应结构/顺序/计数通过返回类型核对  | counts={'formal': 5, 'fallback': 2, 'error': 1} wall=183ms errors=[]
+  [PASS] 仅被注入慢延迟的条目超时；慢条目 4 按逐项策略返回 error  | kinds=['fallback', 'formal', 'fallback', 'formal', 'error', 'formal', 'formal', 'formal']
+  [PASS] 批内顺序与请求下标对齐（request_id=batch-00..07）
+  超时后晚到的真实二段调用：3 个，拿到真实分数 3 个
+
+  逐条正确性对账（返回类型 / 标签 / 证书区间 vs 真实模型分）：
+  ----------------------------------------------------------------------------------------
+  [0] fallback risk pt=0.772 bound=[0.0001,0.9999] true=0.9999  区间包含  兼职刷单，日结三百，手机操作即可，加微信
+  [1] formal   safe score=0.0003 true=0.0003  OK  明天上午十点的项目例会改到三号会议室，请准时
+  [2] fallback risk pt=0.722 bound=[0.0002,0.9998] true=0.9998  区间包含  恭喜您中奖了，一等奖现金八万元，点击链接
+  [3] formal   safe score=0.0004 true=0.0004  OK  这个 bug 是因为空指针没有判断，加个保护
+  [4] error    code=STAGE2_TIMEOUT   true_score=0.9999 (策略拒绝替代)  Win a free iPhone, c
+  [5] formal   safe score=0.0003 true=0.0003  OK  周末打算在家做番茄牛腩，需要买两个番茄和牛肉
+  [6] formal   safe score=0.0000 true=0.0000  OK  The pull request is re
+  [7] formal   safe score=0.0000 true=0.0000  OK  高铁票买好了，周六早上八点二十的车，到上海
+  ----------------------------------------------------------------------------------------
+  [PASS] 5 条 formal 的标签/分数与直接模型前向完全一致
+  [PASS] 2 条 fallback 的上界证书均包含真实二段输出（含晚到结果）
+  [PASS] 批量结束后正式结果缓存仅含 5 条 formal（无 fallback/error）  | entries=5 puts=5
+  [PASS] 故障仍在时重复慢文本仍走替代且不命中正式缓存
+  [PASS] 慢段恢复后同一文本返回 formal、写入并再次命中正式缓存  | recovered=formal/risk score=0.9999 second_hit=True
+
+============================================================================================
+场景 5：慢段恢复 —— 熔断打开快速降级，半开探针成功后自动闭合
+============================================================================================
+  slow phase: kind=fallback stage2=stage2_timeout attempts=2 total=  269.5ms breaker=closed
+  slow phase: kind=fallback stage2=circuit_open  attempts=1 total=  141.1ms breaker=open
+  slow phase: kind=fallback stage2=circuit_open  attempts=0 total=    0.1ms breaker=open
+  denied call: kind=error code=CIRCUIT_OPEN total=0.0ms breaker=open
+  [PASS] 连续超时后熔断打开，拒绝替代的调用收到 CIRCUIT_OPEN 类型错误  | breaker={'state': 'open', 'failures': 3, 'threshold': 3, 'cooldown_left_s': 0.3791, 'opened_count': 1, 'probe_success': 0, 'probe_failure': 0}
+  [PASS] 熔断打开期间调用快速失败（<100ms，不堆积等待慢段）  | total_ms=0.0
+  等待冷却 0.5s，随后慢段恢复（fault -> normal）...
+  [PASS] 半开探针在恢复后的慢段上成功，熔断闭合且返回 formal  | probe kind=formal score=0.0004 breaker={'state': 'closed', 'failures': 0, 'threshold': 3, 'cooldown_left_s': 0.0, 'opened_count': 1, 'probe_success': 1, 'probe_failure': 0}
+  [PASS] 恢复后连续正常请求全部 formal 且类型校验通过
+  [PASS] 慢窗口的替代结果未污染缓存；恢复后该文本 formal 并可缓存命中  | records=4 all_formal=True
+
+============================================================================================
+场景 6：防止慢段重试把正常请求挤出 —— 双车道隔离 + 重试预算/熔断 + 风暴 SLA
+============================================================================================
+  [PASS] 超额重试被有界等待/超时机制收敛（1 个超时 + 2 个过载拒绝）  | outcomes=['Stage2Overloaded', 'Stage2Overloaded', 'Stage2Timeout']
+  [PASS] 治理网关：3 个慢重试并发时 retry 车道实际并发峰值=1（仅 1 个进入二段）  | retry_max_inflight=1 entered_stage=1
+  [PASS] 治理网关：normal 车道的快速请求不受 retry 洪峰影响（<250ms）  | normal latencies(ms)=[0.5, 0.2]
+  [PASS] 朴素单池对照：正常请求被慢任务排队挤出（延迟显著更高）  | naive normal=251ms vs governed normal=0.5ms
+  风暴 cohort kinds={'fallback': 10} max latency=0.215s
+  正常 cohort kinds={'fallback': 4} latencies(ms)=[212, 214, 214, 214]
+  gateway={'normal': {'workers': 4, 'calls': 4, 'timeouts': 4, 'overloads': 10, 'inflight': 4, 'max_inflight': 4}, 'retry': {'workers': 2, 'calls': 2, 'timeouts': 2, 'overloads': 12, 'inflight': 2, 'max_inflight': 2}, 'late_pending': 6} retry_budget={'granted': 14, 'denied': 0, 'remaining': 196}
+  [PASS] 风暴中 14 个响应全部通过返回类型核对  | errors=[]
+  [PASS] 风暴期间正常请求在 SLA 内（<1.0s）拿到类型化结果  | max_normal_latency=0.214s kinds=['fallback', 'fallback', 'fallback', 'fallback']
+  [PASS] 车道并发始终被上限约束（normal<=4, retry<=2），重试无法占满正常车道  | normal_max=4 retry_max=2
+  [PASS] 风暴结束、慢段恢复后新请求回到 formal  | kind=formal score=0.005126
+
+演示总耗时 4.7s
+
+############################################################################################
+核对汇总：35/35 项通过
+ALL DEMO CHECKS PASSED ✅ （返回类型与不变量全部核对通过）

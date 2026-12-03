@@ -1,0 +1,5 @@
+# This project uses ONLY the Python 3.11 standard library.
+# No third-party packages are required to run the demo, tests or server.
+#
+# Optional development tools (not needed):
+# pytest>=7.0
