@@ -1,0 +1,18 @@
+{
+  "schema": "chain-models/v1",
+  "active": "stable",
+  "profiles": {
+    "stable": {
+      "label": "v1 base-trained pair",
+      "encoder": "encoder_v1.json",
+      "scorer": "scorer_v1.json"
+    },
+    "upgraded": {
+      "label": "v2 expanded-trained pair",
+      "encoder": "encoder_v2.json",
+      "scorer": "scorer_v2.json"
+    }
+  },
+  "trained_at_utc": "2026-12-03T03:43:15Z",
+  "train_seconds": 3.5
+}
